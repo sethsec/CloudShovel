@@ -1,6 +1,7 @@
 import json
 import time
 import os
+import uuid
 from pathlib import Path
 from datetime import datetime
 from botocore.exceptions import ClientError
@@ -30,9 +31,58 @@ process_unique_files_script_name = 'process_unique_files.py'
 malware_scanner_script_name = 'malware_scanner.py'
 boto3_session = None
 
+# Unique ID for this CloudShovel run, set at the start of dig() and tagged onto every instance and volume
+# the run creates. Several runs share a region at once, so tag-based cleanup must match on it to avoid
+# terminating other runs' resources.
+run_id = ''
+
 # Add new global variables for bloom filter functionality
 bloom_filter_key = 'known-hashes-python.bloom'
 unique_files_bucket = ''  # Will be set from args, no default
+
+def run_id_tag():
+    return {'Key': 'CloudShovelRunId', 'Value': run_id}
+
+
+def scanner_instance_tags():
+    """Tags for the secret searcher (scanner) instance."""
+    return [
+        {'Key': 'usage', 'Value': 'whoAMI-filesystem-scanner'},
+        {'Key': 'Name', 'Value': 'whoAMI-filesystem-scanner'},
+        {'Key': 'Application', 'Value': 'cloud-image-investigator'},
+        {'Key': 'Owner', 'Value': 'Seth Art'},
+        run_id_tag()
+    ]
+
+
+def duplicator_tag_specifications(ami_id, extra_instance_tags=None):
+    """TagSpecifications for the instance launched from the target AMI and the volumes it creates.
+
+    Volumes are tagged CloudShovel:true from creation, so a run killed before they are attached to the
+    scanner still leaves volumes that list_ebs_volumes.py and similar cleanup can find.
+    """
+    application_tags = [
+        {'Key': 'Application', 'Value': 'cloud-image-investigator'},
+        {'Key': 'Owner', 'Value': 'Seth Art'},
+        run_id_tag()
+    ]
+    instance_tags = [
+        {'Key': 'usage', 'Value': 'whoAMI-filesystem-duplicator'},
+        {'Key': 'Name', 'Value': f'whoAMI-filesystem--duplicator-{ami_id}'},
+        *application_tags,
+        *(extra_instance_tags or [])
+    ]
+    volume_tags = [
+        {'Key': 'CloudShovel', 'Value': 'true'},
+        {'Key': 'AMI', 'Value': ami_id},
+        {'Key': 'CreatedBy', 'Value': 'CloudShovel-Digger'},
+        *application_tags
+    ]
+    return [
+        {'ResourceType': 'instance', 'Tags': instance_tags},
+        {'ResourceType': 'volume', 'Tags': volume_tags}
+    ]
+
 
 def get_ami(ami_id, region):
     try:
@@ -359,12 +409,7 @@ def create_secret_searcher(region, instance_profile_arn, required_az=None, scann
                     'BlockDeviceMappings': [{'DeviceName': '/dev/xvda', 'Ebs': {'VolumeSize': 50}}],
                     'TagSpecifications': [{
                         'ResourceType': 'instance',
-                        'Tags': [
-                            {'Key': 'usage', 'Value': 'whoAMI-filesystem-scanner'},
-                            {'Key': 'Name', 'Value': 'whoAMI-filesystem-scanner'},
-                            {'Key': 'Application', 'Value': 'cloud-image-investigator'},
-                            {'Key': 'Owner', 'Value': 'Seth Art'}
-                        ]
+                        'Tags': scanner_instance_tags()
                     }],
                     'InstanceMarketOptions': {
                         'MarketType': 'spot',
@@ -409,12 +454,7 @@ def create_secret_searcher(region, instance_profile_arn, required_az=None, scann
                         'BlockDeviceMappings': [{'DeviceName': '/dev/xvda', 'Ebs': {'VolumeSize': 50}}],
                         'TagSpecifications': [{
                             'ResourceType': 'instance',
-                            'Tags': [
-                                {'Key': 'usage', 'Value': 'whoAMI-filesystem-scanner'},
-                                {'Key': 'Name', 'Value': 'whoAMI-filesystem-scanner'},
-                                {'Key': 'Application', 'Value': 'cloud-image-investigator'},
-                                {'Key': 'Owner', 'Value': 'Seth Art'}
-                            ]
+                            'Tags': scanner_instance_tags()
                         }]
                     }
 
@@ -449,12 +489,7 @@ def create_secret_searcher(region, instance_profile_arn, required_az=None, scann
                     'BlockDeviceMappings': [{'DeviceName': '/dev/xvda', 'Ebs': {'VolumeSize': 50}}],
                     'TagSpecifications': [{
                         'ResourceType': 'instance',
-                        'Tags': [
-                            {'Key': 'usage', 'Value': 'whoAMI-filesystem-scanner'},
-                            {'Key': 'Name', 'Value': 'whoAMI-filesystem-scanner'},
-                            {'Key': 'Application', 'Value': 'cloud-image-investigator'},
-                            {'Key': 'Owner', 'Value': 'Seth Art'}
-                        ]
+                        'Tags': scanner_instance_tags()
                     }]
                 }
 
@@ -614,15 +649,7 @@ def start_instance_with_target_ami(ami_object, region, is_ena=False, tried_types
             'MaxCount': 1,
             'MinCount': 1,
             'ImageId': ami_id,
-            'TagSpecifications': [{
-                'ResourceType': 'instance',
-                'Tags': [
-                    {'Key': 'usage', 'Value': 'whoAMI-filesystem-duplicator'},
-                    {'Key': 'Name', 'Value': f'whoAMI-filesystem--duplicator-{ami_id}'},
-                    {'Key': 'Application', 'Value': 'cloud-image-investigator'},
-                    {'Key': 'Owner', 'Value': 'Seth Art'}
-                ]
-            }]
+            'TagSpecifications': duplicator_tag_specifications(ami_id)
         }
     else:
         # Use isolated VPC configuration
@@ -639,17 +666,10 @@ def start_instance_with_target_ami(ami_object, region, is_ena=False, tried_types
             'ImageId': ami_id,
             'SubnetId': subnet_id,
             'SecurityGroupIds': [security_group_id],
-            'TagSpecifications': [{
-                'ResourceType': 'instance',
-                'Tags': [
-                    {'Key': 'usage', 'Value': 'whoAMI-filesystem-duplicator'},
-                    {'Key': 'Name', 'Value': f'whoAMI-filesystem--duplicator-{ami_id}'},
-                    {'Key': 'Application', 'Value': 'cloud-image-investigator'},
-                    {'Key': 'Owner', 'Value': 'Seth Art'},
-                    {'Key': 'VPC', 'Value': 'isolated-duplicator-vpc'},
-                    {'Key': 'Security', 'Value': 'no-internet-access'}
-                ]
-            }]
+            'TagSpecifications': duplicator_tag_specifications(ami_id, extra_instance_tags=[
+                {'Key': 'VPC', 'Value': 'isolated-duplicator-vpc'},
+                {'Key': 'Security', 'Value': 'no-internet-access'}
+            ])
         }
 
     # Only add NetworkInterfaces when not using VPC configuration (SubnetId)
@@ -659,6 +679,7 @@ def start_instance_with_target_ami(ami_object, region, is_ena=False, tried_types
             'DeviceIndex': 0
         }]
 
+    instance_id = None
     try:
         instance = ec2.run_instances(**instance_params)
 
@@ -673,6 +694,14 @@ def start_instance_with_target_ami(ami_object, region, is_ena=False, tried_types
 
     except Exception as e:
         error = str(e)
+        # If the instance was created but never became ready, terminate it before retrying.
+        # Otherwise every retry leaves another duplicator (and its volumes) running.
+        if instance_id:
+            log_warning(f"Terminating instance {instance_id}, which did not become ready, before retrying...")
+            try:
+                ec2.terminate_instances(InstanceIds=[instance_id])
+            except Exception as terminate_error:
+                log_error(f"Failed to terminate instance {instance_id}: {terminate_error}. It may be orphaned.")
         if '(ENA)' in error and not is_ena:
             log_warning(f"AMI {ami_id} requires ENA support. Retrying with ENA-compatible settings...")
             return start_instance_with_target_ami(ami_object, region, is_ena=True, tried_types=tried_types)
@@ -919,20 +948,20 @@ def cleanup(region, instance_id=None):
     if instance_id:
         log_success(f'Terminating EC2 secret searcher instance {instance_id}...')
         try:
-            ec2.terminate_instances(InstanceIds=[instance_id])
-            log_success(f'Termination initiated for instance {instance_id}. Waiting for it to terminate...')
             # Wait so the scanner's volumes are detached (and, with DeleteOnTermination, deleted) before
             # delete_volumes runs. Detaching a still-mounted volume from a running instance can hang in 'busy'.
-            waiter = ec2.get_waiter('instance_terminated')
-            waiter.wait(InstanceIds=[instance_id], WaiterConfig={'Delay':5, 'MaxAttempts':60}) # 5 min
-            log_success(f'Instance {instance_id} terminated')
+            terminate_instance_and_wait(ec2, instance_id)
         except Exception as e:
             log_error(f'Error terminating instance {instance_id}: {str(e)}')
+    elif not run_id:
+        # Without a run ID the only possible tag filter matches every scanner in the region,
+        # including those of other CloudShovel runs that are still scanning.
+        log_warning('No scanner instance ID and no run ID; skipping tag-based scanner cleanup.')
     else:
-        log_warning('No specific instance ID provided for cleanup. Attempting to find and terminate secret searcher instance(s) by tags...')
+        log_warning(f'No specific instance ID provided for cleanup. Looking for secret searcher instance(s) tagged with run ID {run_id}...')
         try:
-            instances = ec2.describe_instances(Filters=[{'Name':'tag-key', 'Values':['usage']},
-                                                    {'Name':'tag-value','Values':['whoAMI-filesystem-scanner']}, # CORRECTED TAG
+            instances = ec2.describe_instances(Filters=[{'Name':'tag:usage', 'Values':['whoAMI-filesystem-scanner']},
+                                                    {'Name':'tag:CloudShovelRunId', 'Values':[run_id]},
                                                     {'Name':'instance-state-name', 'Values':['pending','running']}])
 
             instance_ids_to_terminate = []
@@ -947,7 +976,7 @@ def cleanup(region, instance_id=None):
                 # Consider adding a waiter for termination here
                 log_success(f'Termination initiated for instances: {instance_ids_to_terminate}')
             else:
-                log_warning('No running or pending instances found matching the "whoAMI-filesystem-scanner" usage tag.')
+                log_warning(f'No running or pending scanner instances found for run ID {run_id}.')
         except Exception as e:
             log_error(f'Error during tag-based instance cleanup: {str(e)}')
 
@@ -968,14 +997,33 @@ def enable_delete_on_termination(ec2, instance_id, device_names):
         log_success(f'Enabled DeleteOnTermination for {device_name} on instance {instance_id}')
 
 
-def cleanup_scan_resources(region, instance_id_secret_searcher, volume_ids):
-    """Terminate the scanner instance, then delete any of the target AMI's volumes that are left.
+def terminate_instance_and_wait(ec2, instance_id):
+    """Terminate an instance and wait (up to 5 minutes) until it is terminated, so its volumes are released."""
+    ec2.terminate_instances(InstanceIds=[instance_id])
+    log_success(f'Termination initiated for instance {instance_id}. Waiting for it to terminate...')
+    waiter = ec2.get_waiter('instance_terminated')
+    waiter.wait(InstanceIds=[instance_id], WaiterConfig={'Delay':5, 'MaxAttempts':60}) # 5 min
+    log_success(f'Instance {instance_id} terminated')
 
-    The scanner is terminated first so its volumes are released (and usually deleted, via DeleteOnTermination)
-    before delete_volumes runs. Each step logs and continues on failure so one failure doesn't stop the other.
+
+def cleanup_scan_resources(region, instance_id_secret_searcher, volume_ids, instance_id_duplicator=None):
+    """Terminate this run's instances, then delete any of the target AMI's volumes that are left.
+
+    instance_id_duplicator is the target AMI instance, passed only if the run failed before terminating it.
+    Instances are terminated first so their volumes are released (and usually deleted, via DeleteOnTermination)
+    before delete_volumes runs. Each step logs and continues on failure so one failure doesn't stop the others.
     """
-    # 1. Terminate the secret searcher instance. Uses instance_id_secret_searcher if available,
-    # otherwise cleanup falls back to finding scanner instances by tag.
+    # 1. Terminate the duplicator (target AMI instance) if the run didn't get as far as terminating it
+    if instance_id_duplicator:
+        log_warning(f"Attempting to terminate duplicator instance {instance_id_duplicator}.")
+        try:
+            terminate_instance_and_wait(boto3_session.client('ec2', region), instance_id_duplicator)
+        except Exception as duplicator_e:
+            log_error(f"Error terminating duplicator instance {instance_id_duplicator}: {duplicator_e}")
+            log_error("Duplicator instance may be orphaned. Please check AWS console.")
+
+    # 2. Terminate the secret searcher instance. Uses instance_id_secret_searcher if available,
+    # otherwise cleanup falls back to finding this run's scanner instances by tag.
     log_warning("Attempting to cleanup secret searcher instance.")
     try:
         cleanup(region, instance_id=instance_id_secret_searcher)
@@ -984,7 +1032,7 @@ def cleanup_scan_resources(region, instance_id_secret_searcher, volume_ids):
         log_error(f"Error during cleanup of secret searcher instance ({instance_id_msg}): {cleanup_e}")
         log_error("Secret searcher instance may be orphaned. Please check AWS console.")
 
-    # 2. Delete whatever volumes were not deleted along with the scanner
+    # 3. Delete whatever volumes were not deleted along with the instances
     if volume_ids:
         log_warning(f"Attempting to delete volumes: {volume_ids}")
         try:
@@ -1184,12 +1232,17 @@ def dig(args, session):
         unique_files_bucket = args.unique_files_bucket
     
     region = args.region
-    
+
+    global run_id
+    run_id = uuid.uuid4().hex
+    log_success(f'CloudShovel run ID: {run_id}')
+
     # Initialize variables to ensure they are defined for the finally block
     instance_id_secret_searcher = None
     volume_ids = []
     target_ami_obj = None # To store the result of get_ami
     instance_duplicator_details = None # To store result of start_instance_with_target_ami
+    instance_id_duplicator_to_cleanup = None # Set while the target AMI instance exists and still needs terminating
     main_operation_success = False
     scan_start_time_for_logging = time.time() # Initialize early for broader scope if needed
 
@@ -1212,6 +1265,7 @@ def dig(args, session):
         # Step 1: Launch and prepare target instance
         log_success("Step 1: Launching target AMI instance...")
         instance_duplicator_details = start_instance_with_target_ami(target_ami_obj, region)
+        instance_id_duplicator_to_cleanup = instance_duplicator_details['instanceId']
         stop_instance([instance_duplicator_details['instanceId']], region)
 
         # Step 2: Detach volumes and detect their AZ
@@ -1249,6 +1303,7 @@ def dig(args, session):
         # Terminate the target instance
         log_warning(f'Terminating instance {instance_duplicator_details["instanceId"]} created for target AMI...')
         ec2.terminate_instances(InstanceIds=[instance_duplicator_details['instanceId']])
+        instance_id_duplicator_to_cleanup = None
         log_success('Instance terminated')
 
         # Step 3: Now launch Secret Searcher in the SAME AZ as the volumes
@@ -1381,7 +1436,8 @@ def dig(args, session):
         else:
             log_warning(f"Main operations for AMI {current_ami_id_for_logging} did not complete successfully.")
 
-        cleanup_scan_resources(region, instance_id_secret_searcher, volume_ids)
+        cleanup_scan_resources(region, instance_id_secret_searcher, volume_ids,
+                               instance_id_duplicator=instance_id_duplicator_to_cleanup)
 
         log_warning(f"Cleanup process in finally block for AMI {args.ami_id} has concluded.")
 
