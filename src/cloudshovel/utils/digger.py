@@ -866,39 +866,43 @@ def upload_results(instance_id_secret_searcher, target_ami, region):
 def delete_volumes(volume_ids, region):
     log_success(f'Starting deleting volumes {volume_ids} procedure...')
     ec2 = boto3_session.client('ec2', region)
-    successfully_detached_volume_ids = []
 
-    log_success(f'Detaching volumes {volume_ids}...')
-    for volume_id in volume_ids:
-        try:
-            ec2.detach_volume(VolumeId=volume_id)
-            log_success(f"Detachment initiated for volume {volume_id}.")
-            successfully_detached_volume_ids.append(volume_id)
-        except ClientError as e:
-            # If the volume is already detached or in a state where detach is not possible (e.g., instance terminated)
-            # it might still be possible to delete it. Log error and proceed.
-            log_warning(f"Could not detach volume {volume_id} (may already be detached or instance gone): {e}. Will still attempt deletion.")
-            successfully_detached_volume_ids.append(volume_id) # Add to list to attempt deletion
-        except Exception as e:
-            log_error(f"Error during detach_volume for {volume_id}: {e}. It might not be deleted.")
-    
-    if not successfully_detached_volume_ids:
-        log_warning("No volumes were successfully detached or marked for deletion attempt. Skipping deletion phase.")
+    # Volumes attached to the scanner are flagged DeleteOnTermination, so by the time this runs they are usually
+    # already gone along with the scanner instance. Filtering by volume-id (instead of passing VolumeIds=) returns
+    # only the volumes that still exist rather than raising InvalidVolume.NotFound for the missing ones.
+    remaining_volumes = ec2.describe_volumes(Filters=[{'Name': 'volume-id', 'Values': volume_ids}])['Volumes']
+    remaining_volume_states = {volume['VolumeId']: volume['State'] for volume in remaining_volumes}
+
+    already_gone_volume_ids = [volume_id for volume_id in volume_ids if volume_id not in remaining_volume_states]
+    if already_gone_volume_ids:
+        log_success(f'Volumes {already_gone_volume_ids} no longer exist (deleted with the scanner instance).')
+
+    volume_ids_to_delete = [volume_id for volume_id, state in remaining_volume_states.items() if state != 'deleting']
+    if not volume_ids_to_delete:
+        log_success('No volumes left to delete.')
         return
 
-    log_success(f"Waiting for volumes {successfully_detached_volume_ids} to be in 'available' state...")
-    try:
-        # This waiter will wait for all specified volumes to become available.
-        # If some are already available, it will proceed faster for those.
-        waiter = ec2.get_waiter('volume_available')
-        waiter.wait(VolumeIds=successfully_detached_volume_ids, WaiterConfig={'Delay':5, 'MaxAttempts':36}) # Reduced max attempts (3 min)
-    except Exception as e:
-        # If waiter fails, it could be that some volumes never became available or the call timed out.
-        # Proceed to attempt deletion for all volumes we tried to detach.
-        log_error(f"Error while waiting for volumes {successfully_detached_volume_ids} to become available: {e}. Attempting to delete them anyway.")
+    in_use_volume_ids = [volume_id for volume_id in volume_ids_to_delete if remaining_volume_states[volume_id] == 'in-use']
+    if in_use_volume_ids:
+        log_success(f'Detaching volumes {in_use_volume_ids}...')
+        for volume_id in in_use_volume_ids:
+            try:
+                ec2.detach_volume(VolumeId=volume_id)
+                log_success(f"Detachment initiated for volume {volume_id}.")
+            except Exception as e:
+                # The volume may have been detached in the meantime. Deletion is still attempted below.
+                log_warning(f"Could not detach volume {volume_id}: {e}. Will still attempt deletion.")
 
-    log_warning(f'Deleting volumes: {successfully_detached_volume_ids}')
-    for volume_id in successfully_detached_volume_ids:
+        log_success(f"Waiting for volumes {in_use_volume_ids} to be in 'available' state...")
+        try:
+            waiter = ec2.get_waiter('volume_available')
+            waiter.wait(VolumeIds=in_use_volume_ids, WaiterConfig={'Delay':5, 'MaxAttempts':36}) # 3 min
+        except Exception as e:
+            # Proceed to attempt deletion for all volumes anyway
+            log_error(f"Error while waiting for volumes {in_use_volume_ids} to become available: {e}. Attempting to delete them anyway.")
+
+    log_warning(f'Deleting volumes: {volume_ids_to_delete}')
+    for volume_id in volume_ids_to_delete:
         try:
             ec2.delete_volume(VolumeId=volume_id)
             log_success(f"Deletion initiated for volume {volume_id}.")
@@ -916,10 +920,12 @@ def cleanup(region, instance_id=None):
         log_success(f'Terminating EC2 secret searcher instance {instance_id}...')
         try:
             ec2.terminate_instances(InstanceIds=[instance_id])
-            # Consider adding a waiter for termination here if confirmation is critical
-            # waiter = ec2.get_waiter('instance_terminated')
-            # waiter.wait(InstanceIds=[instance_id])
-            log_success(f'Termination initiated for instance {instance_id}')
+            log_success(f'Termination initiated for instance {instance_id}. Waiting for it to terminate...')
+            # Wait so the scanner's volumes are detached (and, with DeleteOnTermination, deleted) before
+            # delete_volumes runs. Detaching a still-mounted volume from a running instance can hang in 'busy'.
+            waiter = ec2.get_waiter('instance_terminated')
+            waiter.wait(InstanceIds=[instance_id], WaiterConfig={'Delay':5, 'MaxAttempts':60}) # 5 min
+            log_success(f'Instance {instance_id} terminated')
         except Exception as e:
             log_error(f'Error terminating instance {instance_id}: {str(e)}')
     else:
@@ -946,8 +952,52 @@ def cleanup(region, instance_id=None):
             log_error(f'Error during tag-based instance cleanup: {str(e)}')
 
 
+def enable_delete_on_termination(ec2, instance_id, device_names):
+    """Flag volumes attached to an instance so AWS deletes them when the instance is terminated.
+
+    Volumes attached after launch default to DeleteOnTermination=false. Without this, any scanner that is
+    terminated before dig()'s finally block runs (processor host scaled in, CloudShovel killed on timeout,
+    the idle-instance cleanup Lambda) leaves its volumes behind in the 'available' state.
+    Errors are raised rather than logged: a scan that can't set this flag would leak its volumes if interrupted.
+    """
+    for device_name in device_names:
+        ec2.modify_instance_attribute(
+            InstanceId=instance_id,
+            BlockDeviceMappings=[{'DeviceName': device_name, 'Ebs': {'DeleteOnTermination': True}}]
+        )
+        log_success(f'Enabled DeleteOnTermination for {device_name} on instance {instance_id}')
+
+
+def cleanup_scan_resources(region, instance_id_secret_searcher, volume_ids):
+    """Terminate the scanner instance, then delete any of the target AMI's volumes that are left.
+
+    The scanner is terminated first so its volumes are released (and usually deleted, via DeleteOnTermination)
+    before delete_volumes runs. Each step logs and continues on failure so one failure doesn't stop the other.
+    """
+    # 1. Terminate the secret searcher instance. Uses instance_id_secret_searcher if available,
+    # otherwise cleanup falls back to finding scanner instances by tag.
+    log_warning("Attempting to cleanup secret searcher instance.")
+    try:
+        cleanup(region, instance_id=instance_id_secret_searcher)
+    except Exception as cleanup_e:
+        instance_id_msg = instance_id_secret_searcher if instance_id_secret_searcher else "tag-based lookup"
+        log_error(f"Error during cleanup of secret searcher instance ({instance_id_msg}): {cleanup_e}")
+        log_error("Secret searcher instance may be orphaned. Please check AWS console.")
+
+    # 2. Delete whatever volumes were not deleted along with the scanner
+    if volume_ids:
+        log_warning(f"Attempting to delete volumes: {volume_ids}")
+        try:
+            delete_volumes(volume_ids, region)
+        except Exception as vol_del_e:
+            log_error(f"Error during delete_volumes: {vol_del_e}")
+            log_error(f"Volumes {volume_ids} might be orphaned. Please check AWS console.")
+    else:
+        log_warning("No volume IDs were recorded; skipping volume deletion.")
+
+
     # iam = boto3_session.client('iam')
-    
+
     # log_success('Deleting role and instance profile...')
     # try:
     #     iam.remove_role_from_instance_profile(InstanceProfileName=secret_searcher_role_name, RoleName=secret_searcher_role_name)
@@ -1225,6 +1275,7 @@ def dig(args, session):
 
         # Step 5: Attach volumes to Secret Searcher
         log_success("Step 5: Attaching volumes to Secret Searcher...")
+        attached_device_names = []
         for volume_id in volume_ids:
             device = devices[0]
             log_success(f'Attaching volume {volume_id} as device {device}')
@@ -1250,12 +1301,16 @@ def dig(args, session):
 
             devices.remove(device)
             in_use_devices[device] = instance_duplicator_details['ami']
+            attached_device_names.append(device)
 
         log_success("Waiting for volumes to be in 'in-use' state...")
         waiter = ec2.get_waiter('volume_in_use')
         waiter.wait(VolumeIds=volume_ids, WaiterConfig={'Delay':3, 'MaxAttempts':60})
+
+        # Set only once the attachments exist. From here on, terminating the scanner for any reason also deletes the volumes.
+        enable_delete_on_termination(ec2, instance_id_secret_searcher, attached_device_names)
         log_success('Volumes are ready to be searched')
-        
+
         scan_start_time_for_logging = time.time() # More precise start time for digging duration
         start_digging_for_secrets(instance_id_secret_searcher, instance_duplicator_details['ami'], region)
         scan_duration = time.time() - scan_start_time_for_logging
@@ -1326,27 +1381,8 @@ def dig(args, session):
         else:
             log_warning(f"Main operations for AMI {current_ami_id_for_logging} did not complete successfully.")
 
-        # 1. Attempt to delete volumes
-        if volume_ids: # Check if volume_ids list was populated
-            log_warning(f"Attempting to delete volumes in finally block: {volume_ids}")
-            try:
-                delete_volumes(volume_ids, region) # region is from dig's scope
-            except Exception as vol_del_e:
-                log_error(f"Error during delete_volumes in finally block: {vol_del_e}")
-                log_error(f"Volumes {volume_ids} might be orphaned. Please check AWS console.")
-        else:
-            log_warning("No volume IDs were recorded; skipping volume deletion in finally block.")
+        cleanup_scan_resources(region, instance_id_secret_searcher, volume_ids)
 
-        # 2. Attempt to cleanup the secret searcher instance
-        # This uses instance_id_secret_searcher if available, otherwise falls back to tag-based cleanup (now corrected)
-        log_warning(f"Attempting to cleanup secret searcher instance in finally block.")
-        try:
-            cleanup(region, instance_id=instance_id_secret_searcher) # Pass ID if we have it, else cleanup uses tags
-        except Exception as cleanup_e:
-            instance_id_msg = instance_id_secret_searcher if instance_id_secret_searcher else "tag-based lookup"
-            log_error(f"Error during cleanup of secret searcher instance ({instance_id_msg}) in finally block: {cleanup_e}")
-            log_error("Secret searcher instance may be orphaned. Please check AWS console.")
-        
         log_warning(f"Cleanup process in finally block for AMI {args.ami_id} has concluded.")
 
 if __name__ == '__main__':
