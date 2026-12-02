@@ -1149,6 +1149,12 @@ def process_unique_files_with_remount(instance_id_secret_searcher, target_ami, r
     execute_unique_files_processing_script(instance_id_secret_searcher, target_ami, region)
 
 
+# Whether findings detected only by YARA (no ClamAV detection) send a Slack alert. Off while the YARA rules are
+# new: public AMIs include pentest images full of legitimate offensive tools, so YARA findings are only recorded
+# in malware_findings.json (see scripts/malware_findings.py in cloud-image-investigator) until they're reviewed.
+ALERT_ON_YARA_ONLY_FINDINGS = False
+
+
 def check_and_alert_malware_findings(target_ami, region):
     """
     Check S3 for malware findings and send Slack alert if critical/high findings detected.
@@ -1177,9 +1183,14 @@ def check_and_alert_malware_findings(target_ami, region):
     # Check for critical/high findings
     findings = findings_data.get('findings', [])
     critical_high = [f for f in findings if f.get('severity') in ['CRITICAL', 'HIGH']]
+    if not ALERT_ON_YARA_ONLY_FINDINGS:
+        yara_only_count = len([f for f in critical_high if not f.get('clamav_result')])
+        if yara_only_count:
+            log_success(f'{yara_only_count} critical/high YARA-only findings for {target_ami} recorded in S3, not alerted')
+        critical_high = [f for f in critical_high if f.get('clamav_result')]
 
     if not critical_high:
-        log_success(f'No critical/high malware findings for {target_ami}')
+        log_success(f'No critical/high malware findings to alert on for {target_ami}')
         return
 
     log_warning(f'ALERT: {len(critical_high)} critical/high findings for {target_ami}!')
