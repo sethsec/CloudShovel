@@ -1087,6 +1087,13 @@ def upload_mount_and_dig_log_only(instance_id_secret_searcher, target_ami, regio
     log_success(f'Log upload completed')
 
 
+# Upper bound for the unique-file step (extraction, malware scan, uploads) on the scanner. AWS-RunShellScript
+# otherwise kills a command after its 1-hour default. Successful runs take a median of about 12 minutes and at most
+# about 45; the queue processor kills a whole CloudShovel run after 4 hours, so this leaves room for the other steps.
+UNIQUE_FILES_COMMAND_TIMEOUT_SECONDS = 150 * 60
+UNIQUE_FILES_WAITER_DELAY_SECONDS = 15
+
+
 def execute_unique_files_processing_script(instance_id_secret_searcher, target_ami, region):
     """Execute the unique files processing script on the scanner instance"""
     ssm = boto3_session.client('ssm', region)
@@ -1106,15 +1113,18 @@ def execute_unique_files_processing_script(instance_id_secret_searcher, target_a
             f'chmod +x /home/ec2-user/process_unique_files.py',
             f'chmod +x /home/ec2-user/malware_scanner.py',
             f'python3 /home/ec2-user/process_unique_files.py --target-ami {target_ami} --unique-files-bucket {unique_files_bucket} --s3-bucket-region {region_to_use}'
-        ]}
+        ],
+        'executionTimeout': [str(UNIQUE_FILES_COMMAND_TIMEOUT_SECONDS)]}
     )
-    
+
     log_success(f'Unique file processing started. Waiting for completion...')
     waiter = ssm.get_waiter('command_executed')
     waiter.wait(
         CommandId=command['Command']['CommandId'],
         InstanceId=instance_id_secret_searcher,
-        WaiterConfig={'Delay': 15, 'MaxAttempts': 180}  # Increased timeout for file extraction
+        # Wait slightly longer than the command may run, so SSM's own timeout ends a stuck command first
+        WaiterConfig={'Delay': UNIQUE_FILES_WAITER_DELAY_SECONDS,
+                      'MaxAttempts': UNIQUE_FILES_COMMAND_TIMEOUT_SECONDS // UNIQUE_FILES_WAITER_DELAY_SECONDS + 8}
     )
     
     # Get command output
@@ -1137,6 +1147,12 @@ def process_unique_files_with_remount(instance_id_secret_searcher, target_ami, r
 
     # Execute the standalone script
     execute_unique_files_processing_script(instance_id_secret_searcher, target_ami, region)
+
+
+# Whether findings detected only by YARA (no ClamAV detection) send a Slack alert. Off while the YARA rules are
+# new: public AMIs include pentest images full of legitimate offensive tools, so YARA findings are only recorded
+# in malware_findings.json (see scripts/malware_findings.py in cloud-image-investigator) until they're reviewed.
+ALERT_ON_YARA_ONLY_FINDINGS = False
 
 
 def check_and_alert_malware_findings(target_ami, region):
@@ -1167,9 +1183,14 @@ def check_and_alert_malware_findings(target_ami, region):
     # Check for critical/high findings
     findings = findings_data.get('findings', [])
     critical_high = [f for f in findings if f.get('severity') in ['CRITICAL', 'HIGH']]
+    if not ALERT_ON_YARA_ONLY_FINDINGS:
+        yara_only_count = len([f for f in critical_high if not f.get('clamav_result')])
+        if yara_only_count:
+            log_success(f'{yara_only_count} critical/high YARA-only findings for {target_ami} recorded in S3, not alerted')
+        critical_high = [f for f in critical_high if f.get('clamav_result')]
 
     if not critical_high:
-        log_success(f'No critical/high malware findings for {target_ami}')
+        log_success(f'No critical/high malware findings to alert on for {target_ami}')
         return
 
     log_warning(f'ALERT: {len(critical_high)} critical/high findings for {target_ami}!')
