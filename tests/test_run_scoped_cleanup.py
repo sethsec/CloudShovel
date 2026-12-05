@@ -42,6 +42,17 @@ class RunTagTests(RunIdTestCase):
         self.assertIn({'Key': 'CloudShovelRunId', 'Value': 'run-1234'}, tags_by_resource_type['volume'])
         self.assertIn({'Key': 'AMI', 'Value': 'ami-target'}, tags_by_resource_type['volume'])
 
+    def test_every_created_resource_is_tagged_with_its_cost_service(self):
+        # Cloud Cost Management attributes spend by the Service tag, so scanners, duplicators and their
+        # volumes must all carry it or their cost shows up unattributed.
+        service_tag = {'Key': 'Service', 'Value': 'cii-cloudshovel'}
+        tags_by_resource_type = {spec['ResourceType']: spec['Tags']
+                                 for spec in digger.duplicator_tag_specifications('ami-target')}
+
+        self.assertIn(service_tag, digger.scanner_instance_tags())
+        self.assertIn(service_tag, tags_by_resource_type['instance'])
+        self.assertIn(service_tag, tags_by_resource_type['volume'])
+
     def test_duplicator_tag_specifications_accept_extra_instance_tags(self):
         extra_tag = {'Key': 'VPC', 'Value': 'isolated-duplicator-vpc'}
         tag_specifications = digger.duplicator_tag_specifications('ami-target', extra_instance_tags=[extra_tag])
