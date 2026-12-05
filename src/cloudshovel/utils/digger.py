@@ -40,6 +40,10 @@ run_id = ''
 bloom_filter_key = 'known-hashes-python.bloom'
 unique_files_bucket = ''  # Will be set from args, no default
 
+# Cloud Cost Management attributes spend by the Service tag; every resource CloudShovel creates carries it
+SERVICE_TAG = {'Key': 'Service', 'Value': 'cii-cloudshovel'}
+
+
 def run_id_tag():
     return {'Key': 'CloudShovelRunId', 'Value': run_id}
 
@@ -51,6 +55,7 @@ def scanner_instance_tags():
         {'Key': 'Name', 'Value': 'whoAMI-filesystem-scanner'},
         {'Key': 'Application', 'Value': 'cloud-image-investigator'},
         {'Key': 'Owner', 'Value': 'Seth Art'},
+        SERVICE_TAG,
         run_id_tag()
     ]
 
@@ -64,6 +69,7 @@ def duplicator_tag_specifications(ami_id, extra_instance_tags=None):
     application_tags = [
         {'Key': 'Application', 'Value': 'cloud-image-investigator'},
         {'Key': 'Owner', 'Value': 'Seth Art'},
+        SERVICE_TAG,
         run_id_tag()
     ]
     instance_tags = [
@@ -816,7 +822,8 @@ def move_volumes_and_terminate_instance(instance_id, instance_id_secret_searcher
                     {'Key': 'CreatedBy', 'Value': 'CloudShovel-Digger'},
                     {'Key': 'Purpose', 'Value': 'filesystem-scanning'},
                     {'Key': 'Application', 'Value': 'cloud-image-investigator'},
-                    {'Key': 'Owner', 'Value': 'Seth Art'}
+                    {'Key': 'Owner', 'Value': 'Seth Art'},
+                    SERVICE_TAG
                 ]
             )
             log_success(f'Tagged volume {volume_id} for cleanup identification')
@@ -1368,7 +1375,8 @@ def dig(args, session):
                         {'Key': 'CreatedBy', 'Value': 'CloudShovel-Digger'},
                         {'Key': 'Purpose', 'Value': 'filesystem-scanning'},
                         {'Key': 'Application', 'Value': 'cloud-image-investigator'},
-                        {'Key': 'Owner', 'Value': 'Seth Art'}
+                        {'Key': 'Owner', 'Value': 'Seth Art'},
+                        SERVICE_TAG
                     ]
                 )
                 log_success(f'Tagged volume {volume_id} for cleanup identification')
