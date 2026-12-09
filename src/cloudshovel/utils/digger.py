@@ -60,6 +60,25 @@ def scanner_instance_tags():
     ]
 
 
+def scanner_tag_specifications():
+    """TagSpecifications for the secret searcher (scanner) instance and the root volume it launches with.
+
+    The root volume is deleted with the scanner, so it doesn't get the CloudShovel=true marker that cleanup
+    tooling uses to find left-behind target volumes; it only needs the Service tag so its cost is attributed.
+    """
+    volume_tags = [
+        {'Key': 'Name', 'Value': 'whoAMI-filesystem-scanner-root'},
+        {'Key': 'Application', 'Value': 'cloud-image-investigator'},
+        {'Key': 'Owner', 'Value': 'Seth Art'},
+        SERVICE_TAG,
+        run_id_tag()
+    ]
+    return [
+        {'ResourceType': 'instance', 'Tags': scanner_instance_tags()},
+        {'ResourceType': 'volume', 'Tags': volume_tags}
+    ]
+
+
 def duplicator_tag_specifications(ami_id, extra_instance_tags=None):
     """TagSpecifications for the instance launched from the target AMI and the volumes it creates.
 
@@ -413,10 +432,7 @@ def create_secret_searcher(region, instance_profile_arn, required_az=None, scann
                     'MinCount': 1,
                     'MaxCount': 1,
                     'BlockDeviceMappings': [{'DeviceName': '/dev/xvda', 'Ebs': {'VolumeSize': 50}}],
-                    'TagSpecifications': [{
-                        'ResourceType': 'instance',
-                        'Tags': scanner_instance_tags()
-                    }],
+                    'TagSpecifications': scanner_tag_specifications(),
                     'InstanceMarketOptions': {
                         'MarketType': 'spot',
                         'SpotOptions': {
@@ -458,10 +474,7 @@ def create_secret_searcher(region, instance_profile_arn, required_az=None, scann
                         'MinCount': 1,
                         'MaxCount': 1,
                         'BlockDeviceMappings': [{'DeviceName': '/dev/xvda', 'Ebs': {'VolumeSize': 50}}],
-                        'TagSpecifications': [{
-                            'ResourceType': 'instance',
-                            'Tags': scanner_instance_tags()
-                        }]
+                        'TagSpecifications': scanner_tag_specifications()
                     }
 
                     # Always use default VPC with AZ placement (never duplicator VPC)
@@ -493,10 +506,7 @@ def create_secret_searcher(region, instance_profile_arn, required_az=None, scann
                     'MinCount': 1,
                     'MaxCount': 1,
                     'BlockDeviceMappings': [{'DeviceName': '/dev/xvda', 'Ebs': {'VolumeSize': 50}}],
-                    'TagSpecifications': [{
-                        'ResourceType': 'instance',
-                        'Tags': scanner_instance_tags()
-                    }]
+                    'TagSpecifications': scanner_tag_specifications()
                 }
 
                 # Always use default VPC with AZ placement (never duplicator VPC)
