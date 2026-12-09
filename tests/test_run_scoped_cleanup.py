@@ -115,6 +115,58 @@ class DuplicatorCleanupTests(RunIdTestCase):
         self.mocked_ec2_client.terminate_instances.assert_called_once_with(InstanceIds=['i-scanner'])
 
 
+class ScannerTagTests(RunIdTestCase):
+
+    def test_scanner_tags_its_root_volume_with_its_cost_service(self):
+        # The scanner's 50 GB root volume is created by run_instances. Without a volume TagSpecification it
+        # carried no tags at all, so its cost showed up unattributed (seen 2026-12-05 after Service tagging).
+        tags_by_resource_type = {spec['ResourceType']: spec['Tags'] for spec in digger.scanner_tag_specifications()}
+
+        self.assertEqual(tags_by_resource_type['instance'], digger.scanner_instance_tags())
+        self.assertIn({'Key': 'Service', 'Value': 'cii-cloudshovel'}, tags_by_resource_type['volume'])
+        self.assertIn({'Key': 'Application', 'Value': 'cloud-image-investigator'}, tags_by_resource_type['volume'])
+        self.assertIn({'Key': 'CloudShovelRunId', 'Value': 'run-1234'}, tags_by_resource_type['volume'])
+
+    def test_scanner_root_volume_is_not_marked_as_a_scanned_volume(self):
+        # CloudShovel=true marks the target AMI's volumes, which cleanup tooling deletes when they are left
+        # behind. The root volume is deleted with the scanner and must not be mistaken for one of them.
+        volume_tags = {spec['ResourceType']: spec['Tags'] for spec in digger.scanner_tag_specifications()}['volume']
+
+        self.assertNotIn('CloudShovel', [tag['Key'] for tag in volume_tags])
+        self.assertNotIn('AMI', [tag['Key'] for tag in volume_tags])
+
+
+class ScannerLaunchTagTests(RunIdTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.mocked_ec2_client.describe_images.return_value = {
+            'Images': [{'ImageId': 'ami-amazon-linux', 'CreationDate': '2026-12-01T00:00:00.000Z'}]}
+        wait_patcher = mock.patch.object(digger, 'wait_for_instance_status')
+        wait_patcher.start()
+        self.addCleanup(wait_patcher.stop)
+        sleep_patcher = mock.patch.object(digger.time, 'sleep')
+        sleep_patcher.start()
+        self.addCleanup(sleep_patcher.stop)
+
+    def test_every_launch_path_tags_the_instance_and_its_root_volume(self):
+        # Every attempt fails, so create_secret_searcher walks all three launch paths: spot, on-demand for
+        # the preferred types, and the final on-demand fallback.
+        self.mocked_ec2_client.run_instances.side_effect = RuntimeError('no capacity')
+
+        with self.assertRaises(Exception):
+            digger.create_secret_searcher('us-east-1', 'arn:aws:iam::123456789012:instance-profile/scanner',
+                                          required_az='us-east-1a')
+
+        launch_calls = self.mocked_ec2_client.run_instances.call_args_list
+        market_types = {call.kwargs.get('InstanceMarketOptions', {}).get('MarketType', 'on-demand') for call in launch_calls}
+        self.assertEqual(market_types, {'spot', 'on-demand'})
+        self.assertIn('t3.2xlarge', [call.kwargs['InstanceType'] for call in launch_calls])
+        for call in launch_calls:
+            resource_types = sorted(spec['ResourceType'] for spec in call.kwargs['TagSpecifications'])
+            self.assertEqual(resource_types, ['instance', 'volume'], f"{call.kwargs['InstanceType']} launch")
+
+
 class DuplicatorLaunchRetryTests(RunIdTestCase):
 
     def setUp(self):
